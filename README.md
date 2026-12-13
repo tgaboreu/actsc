@@ -17,7 +17,7 @@ Two modem modes are supported:
 
 **Service:** [time.tgabor.eu](https://time.tgabor.eu)  
 **Contact:** `info@tgabor.eu`  
-**Version:** 2.0.0
+**Version:** 2.0.1
 
 ---
 
@@ -487,7 +487,7 @@ All log file entries are timestamped in UTC:
 ```
 /var/log/actsc/sync
 ────────────────────────────────────────────────────────────
-[2026-10-25 07:56:00 UTC] actsc 2.0.0 starting: mode=sip service=0 interval=3600 min_samples=10 dry_run=0
+[2026-10-25 07:56:00 UTC] actsc 2.0.1 starting: mode=sip service=0 interval=3600 min_samples=10 dry_run=0
 [2026-10-25 07:56:00 UTC] Sync attempt #1 mode=sip
 [2025-08-25 07:56:52 UTC] Sample #1: acts_utc=1756087012 offset=+1240ms
 [2025-08-25 07:56:53 UTC] Sample #2: acts_utc=1756087013 offset=+1238ms
