@@ -113,6 +113,20 @@ make PKG_CONFIG_PATH=/opt/sofia-sip/lib/pkgconfig
 `sip.c` / `sip.h` hold the SIP user agent and RTP code.  They are
 shared with actsd and utbd, and identical in all three projects.
 
+### Testing
+
+```bash
+sudo install -d -o "$USER" /var/log/actsd /var/log/actsc
+make check ACTSD=../actsd/actsd
+```
+
+`tests/call_test.sh` runs an end-to-end call between actsd and actsc
+on loopback: a V.22bis link, on-time markers and the clock correction
+(actsc runs with `--dry-run`), and the `allow` list.  It needs the
+other program's binary (ACTSD) and write access to both log directories.
+The GitHub Actions workflow runs it on every push and pull request; it
+also checks that `sip.c` / `sip.h` are identical in all three projects.
+
 ---
 
 ## Installation
