@@ -63,7 +63,7 @@ jobs:
           sudo make -C actsc install-service > /dev/null
           printf '%s\n' "mode = sip" "number = sip:time@127.0.0.1:5370" \
               "local_ip = 127.0.0.1" "dry_run = yes" | sudo tee /etc/actsc/actsc.conf > /dev/null
-          sudo systemctl start actsc
+          sudo systemctl start actsc || { sudo journalctl -u actsc --no-pager | tail -n 30; exit 1; }
           for i in $(seq 60); do
               sudo journalctl -u actsc --no-pager | grep -q "Sync attempt #1 SUCCEEDED" && break
               sleep 1
