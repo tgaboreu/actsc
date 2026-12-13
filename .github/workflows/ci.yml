@@ -31,9 +31,9 @@ jobs:
             echo "$repo: $(git -C "$repo" rev-parse --abbrev-ref HEAD) $(git -C "$repo" rev-parse --short HEAD)"
           done
 
-      - name: sip.c and sip.h are identical in actsd, actsc and utbd
+      - name: Shared files are identical in actsd, actsc and utbd
         run: |
-          for f in sip.c sip.h; do
+          for f in sip.c sip.h sdnotify.h tests/sipsim.py; do
             cmp actsc/$f actsd/$f && cmp actsc/$f utbd/$f
           done
 
@@ -54,3 +54,22 @@ jobs:
         run: |
           sudo install -d -o "$USER" /var/log/actsd /var/log/actsc
           CALL_TEST_HOSTS=1 make -C actsc check ACTSD=../actsd/actsd
+
+      # The installed unit (service mode): hardening, Type=notify, status
+      - name: Installed systemd service
+        run: |
+          printf '%s\n' "allow = 127.0.0.1" "local_ip = 127.0.0.1" "sip_port = 5370" > "$RUNNER_TEMP/actsd.conf"
+          actsd/actsd -c "$RUNNER_TEMP/actsd.conf" > "$RUNNER_TEMP/actsd.log" 2>&1 &
+          sudo make -C actsc install-service > /dev/null
+          printf '%s\n' "mode = sip" "number = sip:time@127.0.0.1:5370" \
+              "local_ip = 127.0.0.1" "dry_run = yes" | sudo tee /etc/actsc/actsc.conf > /dev/null
+          sudo systemctl start actsc
+          for i in $(seq 60); do
+              sudo journalctl -u actsc --no-pager | grep -q "Sync attempt #1 SUCCEEDED" && break
+              sleep 1
+          done
+          sudo journalctl -u actsc --no-pager | grep -E "Clock analysis|DRY-RUN|SUCCEEDED|\[SYNC\]" | tail -n 5
+          systemctl is-active actsc
+          systemctl show -p StatusText actsc | tee "$RUNNER_TEMP/show"
+          grep -q "would step" "$RUNNER_TEMP/show"
+          sudo systemctl stop actsc

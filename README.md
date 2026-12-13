@@ -17,7 +17,7 @@ Two modem modes are supported:
 
 **Service:** [time.tgabor.eu](https://time.tgabor.eu)  
 **Contact:** `info@tgabor.eu`  
-**Version:** 2.0.1
+**Version:** 2.1.0
 
 ---
 
@@ -65,6 +65,7 @@ AT commands + dial                               V.22bis 2400bps
 | DUT1 | UT1 − UTC in 0.1s steps |
 | msADV | On-time marker advance (ms) |
 | `*` | On-time marker — time is valid at the moment of receipt |
+| `#` | On-time marker, advance calibrated by the server |
 
 actsc captures the system wall clock at the instant `*` is received,
 computes the offset, collects `min_samples` such measurements, validates
@@ -278,6 +279,9 @@ Common options:
       --call-timeout=SECS  Abort call after this many seconds
                            (default: 60)
       --dry-run            Parse and log but do NOT set clock
+
+Further configuration file keys: local_ip, public_ip, rtp_ports,
+dial_timeout, max_resync_ms, max_spread_ms, echo (see the sample).
   -h, --help               Display this help and exit
   -V, --version            Display version information and exit
 ```
@@ -410,9 +414,11 @@ dial_prefix = ATDP
 
 ### Sampling
 
-actsc collects one time sample per received on-time marker (`*`).
-At each OTM the system wall clock (`CLOCK_REALTIME`) is read as close
-to the OTM as possible and compared to the ACTS-reported UTC time.
+actsc collects one time sample per received on-time marker (`*` or
+`#`).  The arrival of the marker's start bit is timestamped: in SIP
+mode to the sample, from the kernel's receive time of the RTP packet
+and the bit's position in it; in TTY mode from the time the serial
+read returned.
 
 ```
 offset_ms = wall_clock_ms − acts_time_ms
@@ -420,20 +426,40 @@ offset_ms = wall_clock_ms − acts_time_ms
 
 A positive offset means the system clock is fast; negative means slow.
 
+### Calibration (echo)
+
+actsc echoes every marker back (`echo = yes`, the default).  A server
+that supports it, such as actsd or the NIST service, measures the
+round trip, sends the marker half a round trip early and marks it
+`#`.  That round trip includes the time actsc took to echo; in SIP
+mode actsc echoes exactly 25 ms after the marker arrived, measures it,
+and adds half of it to calibrated samples.  The path delay, including
+both modems' own delay, then cancels out.  Samples of the two kinds
+are never mixed: the first `#` starts a new series.
+
 ### Validation
 
-Before setting the clock, actsc performs two checks:
+Before setting the clock, actsc checks:
 
-1. **Consecutive OTMs** — the ACTS timestamps of successive samples
-   must differ by exactly one second. A gap indicates line noise,
-   a misparse, or a partial string received at connection start.
-   A gap starts a new series with the sample that broke it.
+1. **Valid time codes** — every field in range, and the date must
+   agree with the Modified Julian Day.  Anything else (line noise, a
+   partial line) is ignored.
 
-2. **Sanity limit** — the median offset must not exceed
-   `max_offset_sec` (default 300 seconds). An offset larger than
-   this almost certainly indicates a configuration error, a severely
-   wrong system clock, or a parse failure. actsc logs an error and
-   does not set the clock.
+2. **Consecutive OTMs** — the ACTS timestamps of successive samples
+   must differ by exactly one second, with the same marker. A gap
+   starts a new series with the sample that broke it.
+
+3. **Spread** — the interquartile range of the offsets must not
+   exceed `max_spread_ms` (default 50).  A wider spread means a noisy
+   or jittery line; the clock is not set.
+
+4. **Sanity limit** — the median offset must not exceed
+   `max_offset_sec` (default 300 seconds) on the first sync after
+   actsc starts, or `max_resync_ms` (default 2000 ms) on every later
+   sync in service mode.  After the first sync the clock can only have
+   drifted; a larger step means a wrong source, or someone on the line
+   moving the clock a little at every call.  It is refused and logged;
+   restart actsc to allow a large step again.
 
 ### Correction
 
@@ -443,13 +469,25 @@ Once `min_samples` consecutive, consistent OTMs have been collected:
    outliers caused by momentary line noise or scheduler jitter).
 
 2. The system clock is stepped by `−median_offset` with
-   `clock_settime(CLOCK_REALTIME)`, keeping millisecond resolution.
+   `clock_settime(CLOCK_REALTIME)`.
 
 The ACTS line carries whole seconds, but the on-time marker itself
-defines the instant within the second, so the result is accurate to
-the jitter of the path: typically a few tens of milliseconds over
-SIP/VoIP, plus the serial port latency in TTY mode (USB serial adapters
-can buffer up to 16ms; `setserial /dev/ttyUSB0 low_latency` helps).
+defines the instant within the second.  With a calibrating server the
+result is limited by how much the path delay varies and how
+symmetric it is: about 1 ms over loopback, a few milliseconds over a
+quiet VoIP path.  Without calibration it is off by the path delay
+minus the fixed 50 ms advance.  In TTY mode add the serial port
+latency (USB serial adapters can buffer up to 16ms;
+`setserial /dev/ttyUSB0 low_latency` helps).
+
+### Service mode
+
+In service mode actsc syncs every `poll_interval` seconds.  After a
+failed attempt it tries again sooner: after 1, 2, 4 ... minutes, at
+most `poll_interval`.  The schedule uses the monotonic clock, so its
+own clock steps do not disturb it.  Under systemd, `systemctl status
+actsc` shows the last result; the unit's watchdog restarts actsc if it
+ever hangs.
 
 ### Recommended workflow
 
@@ -487,7 +525,7 @@ All log file entries are timestamped in UTC:
 ```
 /var/log/actsc/sync
 ────────────────────────────────────────────────────────────
-[2026-10-25 07:56:00 UTC] actsc 2.0.1 starting: mode=sip service=0 interval=3600 min_samples=10 dry_run=0
+[2026-10-25 07:56:00 UTC] actsc 2.1.0 starting: mode=sip service=0 interval=3600 min_samples=10 dry_run=0
 [2026-10-25 07:56:00 UTC] Sync attempt #1 mode=sip
 [2025-08-25 07:56:52 UTC] Sample #1: acts_utc=1756087012 offset=+1240ms
 [2025-08-25 07:56:53 UTC] Sample #2: acts_utc=1756087013 offset=+1238ms

@@ -100,12 +100,33 @@ number = 1234
 #
 # min_samples = 10
 
-# Maximum accepted clock offset in seconds.
-# If the computed correction exceeds this value, actsc will
-# refuse to set the clock and log an error.
+# Maximum accepted clock offset in seconds, for the first sync
+# after actsc starts.  If the computed correction exceeds this
+# value, actsc will refuse to set the clock and log an error.
 # (optional, default: 300)
 #
 # max_offset_sec = 300
+
+# Maximum step in milliseconds for every later sync in service
+# mode.  After the first sync the clock can only have drifted, so
+# a larger step means a wrong source; it is refused until actsc is
+# restarted.  (optional, default: 2000)
+#
+# max_resync_ms = 2000
+
+# Maximum spread (interquartile range) of the offsets of one call,
+# in milliseconds.  A wider spread means a noisy or jittery line;
+# the clock is not set.  (optional, default: 50)
+#
+# max_spread_ms = 50
+
+# Echo each on-time marker back to the server.  The server then
+# measures the round trip, calibrates its advance and marks the
+# time codes with '#' instead of '*'; this removes the path delay
+# from the result.  Servers that do not calibrate ignore the echo.
+# (optional, default: yes)
+#
+# echo = yes
 
 # Abort a call after this many seconds if not enough samples
 # have been collected.

@@ -25,8 +25,13 @@
  *               synchronisation attempts.  Intended for use with the
  *               supplied systemd unit.
  *
- * Each on-time marker ('*') is timestamped on arrival.  The clock is
- * stepped by the median offset of min_samples consecutive markers.
+ * Each on-time marker ('*', or '#' once the server has calibrated its
+ * advance) is timestamped on arrival, to the sample in SIP mode.  The
+ * marker is echoed back, so that the server can measure the round trip
+ * and calibrate the advance; the time this client takes to echo it is
+ * measured too, and half of it is added to calibrated markers (the
+ * server's half round trip includes it).  The clock is stepped by the
+ * median offset of min_samples consecutive markers.
  * The client always hangs up first, so the modem is back in command
  * mode before the server drops its carrier.
  *
@@ -56,6 +61,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <time.h>
+#include <math.h>
 #include <getopt.h>
 #include <limits.h>
 #include <fcntl.h>
@@ -70,11 +76,12 @@
 #include <spandsp.h>
 
 #include "sip.h"
+#include "sdnotify.h"
 
 /* ------------------------------------------------------------------ */
 /*  Version                                                             */
 /* ------------------------------------------------------------------ */
-#define ACTSC_VERSION           "2.0.1"
+#define ACTSC_VERSION           "2.1.0"
 
 /* ------------------------------------------------------------------ */
 /*  Defaults                                                            */
@@ -86,6 +93,8 @@
 #define DEFAULT_POLL_INTERVAL   3600
 #define DEFAULT_MIN_SAMPLES     10          /* valid OTMs before set    */
 #define DEFAULT_MAX_OFFSET_SEC  300
+#define DEFAULT_MAX_RESYNC_MS   2000        /* later syncs in service mode */
+#define DEFAULT_MAX_SPREAD_MS   50          /* interquartile range of offsets */
 #define DEFAULT_TTY_BAUD        B2400
 #define DEFAULT_CALL_TIMEOUT    60
 #define DEFAULT_DIAL_TIMEOUT    45
@@ -101,8 +110,17 @@
 /* ------------------------------------------------------------------ */
 /*  Modem / audio parameters (SIP mode)                                 */
 /* ------------------------------------------------------------------ */
+#define SAMPLE_RATE             8000
 #define FRAME_SAMPLES           160
 #define FRAME_MS                20
+#define NS_PER_SAMPLE           (1000000000LL / SAMPLE_RATE)
+
+/*
+ * SIP mode echoes the on-time marker exactly this long after its start
+ * bit arrived.  A constant turnaround keeps the server's round trip, and
+ * so its advance, steady; 25 ms is always reachable with 20 ms frames.
+ */
+#define ECHO_TURNAROUND_NS      25000000LL
 #define HANDSHAKE_TIMEOUT_SEC   45
 
 /* ------------------------------------------------------------------ */
@@ -159,7 +177,8 @@ typedef enum {
 /* ------------------------------------------------------------------ */
 typedef struct {
     time_t   acts_time;
-    long     offset_ms;     /* system clock - ACTS time at the OTM */
+    double   offset_ms;     /* system clock - ACTS time at the OTM */
+    char     mark;          /* '*' or '#' */
 } time_sample_t;
 
 #define MAX_SAMPLES 16
@@ -185,11 +204,15 @@ typedef struct {
     char at_init[256];
     char dial_prefix[32];
     int  tty_baud_flag;
+    int  tty_baud;              /* bits per second */
 
     /* Common */
     int  poll_interval;
     int  min_samples;
     int  max_offset_sec;
+    int  max_resync_ms;
+    int  max_spread_ms;
+    int  echo;                  /* echo the on-time marker (default yes) */
     int  service_mode;
     int  dry_run;
     int  call_timeout;
@@ -219,6 +242,25 @@ typedef struct {
     rx_state_t          rx_char_state;
     int                 rx_char_bits;
     int                 rx_char_bit_count;
+    int64_t             rx_char_start_ns;
+
+    /* UTC time (ns) of the sample being generated / received */
+    int64_t             tx_ns;
+    int64_t             rx_ns;
+
+    /* Echo of the on-time marker (SIP mode TX) */
+    char                echo_char;          /* 0 = nothing to echo */
+    int                 echo_bit;           /* -1 = not started */
+
+    /* Marker waiting for its echo to leave (turnaround unknown yet) */
+    int                 otm_pending;
+    time_t              otm_acts;
+    int64_t             otm_rx_ns;
+    char                otm_mark;
+
+    /* Echo turnarounds of this call, ms */
+    double              ta_ms[16];
+    int                 nta;
 
     unsigned long       frames_sent;
     unsigned long       frames_recv;
@@ -237,6 +279,8 @@ typedef struct {
     /* Sync result */
     int                 sync_done;
     int                 sync_attempted;
+    int                 synced_once;        /* a sync succeeded since start */
+    char                status[200];
 
     /* Program lifecycle */
     int                 running;
@@ -354,6 +398,17 @@ static void sig_handler(int sig)
 /*  Runs between two passes of the CLI parser, so values set here are  */
 /*  overridden by any command-line option.                              */
 /* ------------------------------------------------------------------ */
+/* A whole decimal number, or -1 */
+static int parse_int(const char *val, int *out)
+{
+    char *end;
+    errno = 0;
+    long v = strtol(val, &end, 10);
+    if (end == val || *end || errno || v < INT_MIN || v > INT_MAX) return -1;
+    *out = (int)v;
+    return 0;
+}
+
 static int baud_from_string(const char *s)
 {
     int n = atoi(s);
@@ -373,11 +428,12 @@ static int baud_from_string(const char *s)
     }
 }
 
-static int parse_bool(const char *val)
+static int parse_bool(const char *val, int *out)
 {
-    return atoi(val) != 0 ||
-           strcmp(val, "yes")  == 0 ||
-           strcmp(val, "true") == 0;
+    if (!strcmp(val, "yes") || !strcmp(val, "true") || !strcmp(val, "1")) *out = 1;
+    else if (!strcmp(val, "no") || !strcmp(val, "false") || !strcmp(val, "0")) *out = 0;
+    else return -1;
+    return 0;
 }
 
 static int config_parse(actsc_config_t *cfg)
@@ -394,12 +450,19 @@ static int config_parse(actsc_config_t *cfg)
 
     char line[512];
     int  lineno = 0;
+    int  bad    = 0;
 
     while (fgets(line, sizeof(line), f)) {
         lineno++;
 
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
+        else if (!feof(f)) {
+            fprintf(stderr, "ERROR: %s:%d: line longer than %d characters\n",
+                    cfg->config_file, lineno, (int)sizeof(line) - 2);
+            fclose(f);
+            return -1;
+        }
 
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
@@ -428,6 +491,7 @@ static int config_parse(actsc_config_t *cfg)
         if (vp <= vend)
             snprintf(val, sizeof(val), "%.*s", (int)(vend - vp + 1), vp);
 
+        int rc = 0;
         if (strcmp(key, "mode") == 0) {
             if      (strcmp(val, "tty") == 0) cfg->mode = MODE_TTY;
             else if (strcmp(val, "sip") == 0) cfg->mode = MODE_SIP;
@@ -449,11 +513,11 @@ static int config_parse(actsc_config_t *cfg)
         } else if (strcmp(key, "public_ip") == 0) {
             snprintf(cfg->public_ip, sizeof(cfg->public_ip), "%s", val);
         } else if (strcmp(key, "sip_port") == 0) {
-            cfg->sip_port = atoi(val);
+            rc = parse_int(val, &cfg->sip_port);
         } else if (strcmp(key, "rtp_ports") == 0) {
-            if (sscanf(val, "%d-%d", &cfg->rtp_min, &cfg->rtp_max) != 2)
-                fprintf(stderr, "WARNING: %s:%d: rtp_ports must be MIN-MAX\n",
-                        cfg->config_file, lineno);
+            char extra;
+            if (sscanf(val, "%d-%d%c", &cfg->rtp_min, &cfg->rtp_max, &extra) != 2)
+                rc = -1;
         } else if (!strcmp(key, "host") || !strcmp(key, "port") ||
                    !strcmp(key, "peername") || !strcmp(key, "secret")) {
             fprintf(stderr, "ERROR: %s:%d: '%s' is an IAX2 setting; actsc 2.x "
@@ -471,28 +535,40 @@ static int config_parse(actsc_config_t *cfg)
             snprintf(cfg->dial_prefix, sizeof(cfg->dial_prefix), "%s", val);
         } else if (strcmp(key, "tty_baud") == 0) {
             cfg->tty_baud_flag = baud_from_string(val);
+            cfg->tty_baud      = atoi(val);
         } else if (strcmp(key, "poll_interval") == 0) {
-            cfg->poll_interval = atoi(val);
+            rc = parse_int(val, &cfg->poll_interval);
         } else if (strcmp(key, "min_samples") == 0) {
-            cfg->min_samples = atoi(val);
+            rc = parse_int(val, &cfg->min_samples);
         } else if (strcmp(key, "max_offset_sec") == 0) {
-            cfg->max_offset_sec = atoi(val);
+            rc = parse_int(val, &cfg->max_offset_sec);
+        } else if (strcmp(key, "max_resync_ms") == 0) {
+            rc = parse_int(val, &cfg->max_resync_ms);
+        } else if (strcmp(key, "max_spread_ms") == 0) {
+            rc = parse_int(val, &cfg->max_spread_ms);
+        } else if (strcmp(key, "echo") == 0) {
+            rc = parse_bool(val, &cfg->echo);
         } else if (strcmp(key, "service_mode") == 0) {
-            cfg->service_mode = parse_bool(val);
+            rc = parse_bool(val, &cfg->service_mode);
         } else if (strcmp(key, "dry_run") == 0) {
-            cfg->dry_run = parse_bool(val);
+            rc = parse_bool(val, &cfg->dry_run);
         } else if (strcmp(key, "call_timeout") == 0) {
-            cfg->call_timeout = atoi(val);
+            rc = parse_int(val, &cfg->call_timeout);
         } else if (strcmp(key, "dial_timeout") == 0) {
-            cfg->dial_timeout = atoi(val);
+            rc = parse_int(val, &cfg->dial_timeout);
         } else {
             fprintf(stderr, "WARNING: %s:%d: unknown key: %s\n",
                     cfg->config_file, lineno, key);
         }
+        if (rc < 0) {
+            fprintf(stderr, "ERROR: %s:%d: invalid value for %s: %s\n",
+                    cfg->config_file, lineno, key, val);
+            bad = 1;
+        }
     }
 
     fclose(f);
-    return 0;
+    return bad ? -1 : 0;
 }
 
 static void config_apply_defaults(actsc_config_t *cfg)
@@ -502,6 +578,10 @@ static void config_apply_defaults(actsc_config_t *cfg)
     if (cfg->poll_interval  == 0) cfg->poll_interval  = DEFAULT_POLL_INTERVAL;
     if (cfg->min_samples    == 0) cfg->min_samples    = DEFAULT_MIN_SAMPLES;
     if (cfg->max_offset_sec == 0) cfg->max_offset_sec = DEFAULT_MAX_OFFSET_SEC;
+    if (cfg->max_resync_ms  == 0) cfg->max_resync_ms  = DEFAULT_MAX_RESYNC_MS;
+    if (cfg->max_spread_ms  == 0) cfg->max_spread_ms  = DEFAULT_MAX_SPREAD_MS;
+    if (cfg->echo           <  0) cfg->echo           = 1;
+    if (cfg->tty_baud       == 0) cfg->tty_baud       = 2400;
     if (cfg->tty_baud_flag  == 0) cfg->tty_baud_flag  = DEFAULT_TTY_BAUD;
     if (cfg->call_timeout   == 0) cfg->call_timeout   = DEFAULT_CALL_TIMEOUT;
     if (cfg->dial_timeout   == 0) cfg->dial_timeout   = DEFAULT_DIAL_TIMEOUT;
@@ -544,6 +624,13 @@ static int config_validate(const actsc_config_t *cfg)
         ok = 0;
     }
 
+    if (cfg->max_offset_sec < 1 || cfg->max_resync_ms < 1 || cfg->max_spread_ms < 1 ||
+        cfg->call_timeout < 10 || cfg->dial_timeout < 5) {
+        fprintf(stderr, "ERROR: max_offset_sec, max_resync_ms and max_spread_ms must be "
+                        "positive, call_timeout >= 10 and dial_timeout >= 5.\n");
+        ok = 0;
+    }
+
     return ok ? 0 : -1;
 }
 
@@ -574,9 +661,13 @@ static void print_help(const char *prog)
         "  -i, --interval=SECS      Poll interval (default: %d)\n"
         "      --min-samples=N      Valid OTMs before set (default: %d,"
         " max: %d)\n"
-        "      --max-offset=SECS    Sanity ceiling (default: %d)\n"
+        "      --max-offset=SECS    Sanity ceiling for the first sync (default: %d)\n"
         "      --call-timeout=SECS  Call timeout (default: %d)\n"
         "      --dry-run            Parse but do not set clock\n"
+        "\n"
+        "Further configuration file keys: local_ip, public_ip, rtp_ports,\n"
+        "dial_timeout, max_resync_ms (later syncs, default %d), max_spread_ms\n"
+        "(default %d), echo (echo the on-time marker, default yes).\n"
         "  -h, --help               This help\n"
         "  -V, --version            Version\n"
         "\n",
@@ -586,7 +677,8 @@ static void print_help(const char *prog)
         DEFAULT_POLL_INTERVAL,
         DEFAULT_MIN_SAMPLES, MAX_SAMPLES,
         DEFAULT_MAX_OFFSET_SEC,
-        DEFAULT_CALL_TIMEOUT
+        DEFAULT_CALL_TIMEOUT,
+        DEFAULT_MAX_RESYNC_MS, DEFAULT_MAX_SPREAD_MS
     );
 }
 
@@ -662,11 +754,16 @@ static int cli_parse(int argc, char *argv[], actsc_config_t *cfg)
             case 'u':
                 snprintf(cfg->username, sizeof(cfg->username), "%s", optarg);
                 break;
-            case 'w':
+            case 'w': {
+                static int warned;
+                if (!warned++)
+                    fprintf(stderr, "WARNING: a password on the command line is visible "
+                            "to other users (ps); put it in the configuration file\n");
                 snprintf(cfg->password, sizeof(cfg->password), "%s", optarg);
                 break;
+            }
             case 'p':
-                cfg->sip_port = atoi(optarg);
+                if (parse_int(optarg, &cfg->sip_port) < 0) goto bad_number;
                 break;
             case 'N':
                 snprintf(cfg->number,   sizeof(cfg->number),   "%s", optarg);
@@ -684,6 +781,7 @@ static int cli_parse(int argc, char *argv[], actsc_config_t *cfg)
                 break;
             case 'B':
                 cfg->tty_baud_flag = baud_from_string(optarg);
+                cfg->tty_baud      = atoi(optarg);
                 break;
             case 'c':
                 snprintf(cfg->config_file, sizeof(cfg->config_file),
@@ -694,14 +792,17 @@ static int cli_parse(int argc, char *argv[], actsc_config_t *cfg)
                 cfg->service_mode = 1;
                 break;
             case 'i':
-                cfg->poll_interval = atoi(optarg);
+                if (parse_int(optarg, &cfg->poll_interval) < 0) goto bad_number;
                 break;
             case OPT_MIN_SAMPLES:
-                cfg->min_samples    = atoi(optarg); break;
+                if (parse_int(optarg, &cfg->min_samples) < 0) goto bad_number;
+                break;
             case OPT_MAX_OFFSET:
-                cfg->max_offset_sec = atoi(optarg); break;
+                if (parse_int(optarg, &cfg->max_offset_sec) < 0) goto bad_number;
+                break;
             case OPT_CALL_TIMEOUT:
-                cfg->call_timeout   = atoi(optarg); break;
+                if (parse_int(optarg, &cfg->call_timeout) < 0) goto bad_number;
+                break;
             case OPT_DRY_RUN:
                 cfg->dry_run = 1; break;
             case 'h':
@@ -720,6 +821,10 @@ static int cli_parse(int argc, char *argv[], actsc_config_t *cfg)
     }
 
     return 0;
+
+bad_number:
+    fprintf(stderr, "ERROR: not a number: %s\n", optarg);
+    return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -750,14 +855,21 @@ static long ms_until(const struct timespec *deadline)
 /* ------------------------------------------------------------------ */
 static int acts_parse(const char *line, time_t *out_time)
 {
-    long mjd;
-    int  yr, mo, da, hh, mm, ss, dst, ls;
+    long   mjd;
+    int    yr, mo, da, hh, mm, ss, dst, ls, end = 0;
+    double dut1, adv;
 
     int n = sscanf(line,
-                   " %ld %d-%d-%d %d:%d:%d %d %d %*s %*s UTC(ACTS)",
-                   &mjd, &yr, &mo, &da, &hh, &mm, &ss, &dst, &ls);
+                   " %ld %d-%d-%d %d:%d:%d %d %d %lf %lf UTC(ACTS)%n",
+                   &mjd, &yr, &mo, &da, &hh, &mm, &ss, &dst, &ls, &dut1, &adv, &end);
 
-    if (n < 9) return -1;
+    /* Every field must be in range: line noise can garble any of them */
+    if (n < 11 || end == 0 ||
+        yr < 0 || yr > 99 || mo < 1 || mo > 12 || da < 1 || da > 31 ||
+        hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60 ||
+        dst < 0 || dst > 99 || ls < 0 || ls > 2 ||
+        dut1 < -0.95 || dut1 > 0.95 || adv < 0 || adv > 1000)
+        return -1;
 
     struct tm utc;
     memset(&utc, 0, sizeof(utc));
@@ -771,33 +883,67 @@ static int acts_parse(const char *line, time_t *out_time)
     time_t t = timegm(&utc);
     if (t == (time_t)-1) return -1;
 
+    /* The date must agree with the Modified Julian Day */
+    if ((long)(t / 86400) + 40587 != mjd) return -1;
+
     *out_time = t;
     return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/*  On-time marker received — called the moment '*' arrives            */
+/*  On-time markers                                                     */
 /* ------------------------------------------------------------------ */
-static void on_otm(const char *line)
+static int64_t ts_ns(const struct timespec *t)
 {
-    struct timespec wall;
-    clock_gettime(CLOCK_REALTIME, &wall);
+    return (int64_t)t->tv_sec * 1000000000LL + t->tv_nsec;
+}
 
-    LOG_MSG(LOG_INFO, "RX: %s*", line);
+static int64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return ts_ns(&t);
+}
 
-    time_t acts_time;
-    if (acts_parse(line, &acts_time) < 0) {
-        LOG("WARN: Failed to parse ACTS string: '%s'", line);
-        return;
+static int compare_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/*
+ * A marker with its arrival time (rx_ns, the start bit) and the time
+ * this client took to echo it (ta_ns, 0 = no echo).  A calibrated
+ * marker ('#') was sent half a round trip early, and that round trip
+ * includes our turnaround: add half of the typical turnaround back.
+ */
+static void add_sample(time_t acts_time, int64_t rx_ns, int64_t ta_ns, char mark)
+{
+    double ta_half = 0;
+
+    if (ta_ns > 0) {
+        if (g.nta == (int)(sizeof(g.ta_ms) / sizeof(g.ta_ms[0]))) {
+            memmove(g.ta_ms, g.ta_ms + 1, sizeof(g.ta_ms) - sizeof(g.ta_ms[0]));
+            g.nta--;
+        }
+        g.ta_ms[g.nta++] = ta_ns / 1e6;
+    }
+    if (mark == '#' && g.nta > 0) {
+        double sorted[16];
+        memcpy(sorted, g.ta_ms, sizeof(double) * g.nta);
+        qsort(sorted, g.nta, sizeof(double), compare_double);
+        ta_half = sorted[g.nta / 2] / 2;
     }
 
-    /* Only consecutive seconds are trusted; a gap starts a new series */
-    if (g.sample_count > 0 &&
-        acts_time != g.samples[g.sample_count - 1].acts_time + 1) {
-        LOG("Non-consecutive OTM (previous %ld, now %ld) - "
-            "restarting sample series",
-            (long)g.samples[g.sample_count - 1].acts_time, (long)acts_time);
-        g.sample_count = 0;
+    /* Consecutive seconds with the same marker only; else a new series */
+    if (g.sample_count > 0) {
+        const time_sample_t *last = &g.samples[g.sample_count - 1];
+        if (acts_time != last->acts_time + 1 || mark != last->mark) {
+            LOG("%s - restarting sample series", mark != last->mark
+                ? (mark == '#' ? "Server calibrated ('#')" : "Server no longer calibrated")
+                : "Non-consecutive on-time marker");
+            g.sample_count = 0;
+        }
     }
 
     if (g.sample_count == MAX_SAMPLES) {
@@ -806,26 +952,63 @@ static void on_otm(const char *line)
         g.sample_count--;
     }
 
-    long offset_ms = (long)(wall.tv_sec - acts_time) * 1000L
-                   + wall.tv_nsec / 1000000L;
+    double offset_ms = (rx_ns - (int64_t)acts_time * 1000000000LL) / 1e6 + ta_half;
 
     g.samples[g.sample_count].acts_time = acts_time;
     g.samples[g.sample_count].offset_ms = offset_ms;
+    g.samples[g.sample_count].mark      = mark;
     g.sample_count++;
 
-    LOG("OTM sample #%d: acts=%ld offset=%+ldms",
-        g.sample_count, (long)acts_time, offset_ms);
-    LOG_SYNC(LOG_INFO, "Sample #%d: acts_utc=%ld offset=%+ldms",
-             g.sample_count, (long)acts_time, offset_ms);
+    LOG("OTM sample #%d '%c': acts=%ld offset=%+.1fms (echo turnaround %.1fms)",
+        g.sample_count, mark, (long)acts_time, offset_ms, ta_ns / 1e6);
+    LOG_SYNC(LOG_INFO, "Sample #%d '%c': acts_utc=%ld offset=%+.1fms",
+             g.sample_count, mark, (long)acts_time, offset_ms);
+}
+
+static void echo_now(void);
+
+/* The marker's start bit arrived at rx_ns */
+static void on_otm(const char *line, char mark, int64_t rx_ns)
+{
+    LOG_MSG(LOG_INFO, "RX: %s%c", line, mark);
+
+    time_t acts_time;
+    if (acts_parse(line, &acts_time) < 0) {
+        LOG("Ignoring an invalid time code: '%s'", line);
+        return;
+    }
+
+    if (!g_cfg.echo) {
+        add_sample(acts_time, rx_ns, 0, mark);
+        return;
+    }
+
+    /* The sample is complete once the echo has left */
+    g.otm_pending = 1;
+    g.otm_acts    = acts_time;
+    g.otm_rx_ns   = rx_ns;
+    g.otm_mark    = mark;
+    g.echo_char   = mark;
+    if (g_cfg.mode == MODE_TTY)
+        echo_now();
+}
+
+/* The echo's start bit left at tx_ns */
+static void echo_sent(int64_t tx_ns)
+{
+    if (!g.otm_pending) return;
+    g.otm_pending = 0;
+    add_sample(g.otm_acts, g.otm_rx_ns, tx_ns - g.otm_rx_ns, g.otm_mark);
 }
 
 /* ------------------------------------------------------------------ */
 /*  Character accumulator — shared between SIP and TTY paths            */
+/*  start_ns: when the character's start bit arrived                    */
 /* ------------------------------------------------------------------ */
-static void feed_char(uint8_t c)
+static void feed_char(uint8_t c, int64_t start_ns)
 {
-    if (c == '*' && strstr(g.line_buf, "UTC(ACTS)")) {
-        on_otm(g.line_buf);
+    if ((c == '*' || c == '#') && strstr(g.line_buf, "UTC(ACTS)")) {
+        on_otm(g.line_buf, (char)c, start_ns);
     } else if (c >= 0x20 && c < 0x7f) {
         if (g.line_len < (int)sizeof(g.line_buf) - 1) {
             g.line_buf[g.line_len++] = (char)c;
@@ -846,61 +1029,77 @@ static void feed_char(uint8_t c)
 /*  Returns 0 when the clock was set (or would be, in dry-run mode),   */
 /*  -1 when it was refused or failed.                                   */
 /* ------------------------------------------------------------------ */
-static int compare_long(const void *a, const void *b)
-{
-    long la = *(const long *)a;
-    long lb = *(const long *)b;
-    return (la > lb) - (la < lb);
-}
-
 static int try_set_clock(void)
 {
-    long offsets[MAX_SAMPLES];
-    int  n = g.sample_count;
+    double offsets[MAX_SAMPLES];
+    int    n = g.sample_count;
     for (int i = 0; i < n; i++)
         offsets[i] = g.samples[i].offset_ms;
-    qsort(offsets, n, sizeof(long), compare_long);
-    long median_ms = offsets[n / 2];
+    qsort(offsets, n, sizeof(double), compare_double);
+    double median_ms = offsets[n / 2];
+    double spread_ms = offsets[(3 * n) / 4] - offsets[n / 4];
 
-    LOG("Clock analysis: samples=%d median_offset=%+ldms", n, median_ms);
+    LOG("Clock analysis: samples=%d marker='%c' median_offset=%+.1fms spread=%.1fms",
+        n, g.samples[0].mark, median_ms, spread_ms);
+    snprintf(g.status, sizeof(g.status), "attempt %d failed", g.sync_attempted);
 
-    if (labs(median_ms) > (long)g_cfg.max_offset_sec * 1000L) {
-        LOG("ERROR: Offset %+ldms exceeds sanity limit %ds — refusing",
-            median_ms, g_cfg.max_offset_sec);
-        LOG_SYNC(LOG_ERR,
-                 "Clock set refused: offset=%+ldms limit=%ds",
-                 median_ms, g_cfg.max_offset_sec);
+    /* The interquartile range: robust to a few outliers, not to a noisy line */
+    if (spread_ms > g_cfg.max_spread_ms) {
+        LOG("ERROR: Offsets spread over %.1fms (limit %dms) — refusing",
+            spread_ms, g_cfg.max_spread_ms);
+        LOG_SYNC(LOG_ERR, "Clock set refused: spread=%.1fms limit=%dms",
+                 spread_ms, g_cfg.max_spread_ms);
+        return -1;
+    }
+
+    /*
+     * The first sync may correct up to max_offset_sec.  After it, the
+     * clock can only have drifted: a larger step means a wrong source
+     * (or someone on the line), so it is refused until a restart.
+     */
+    double limit_ms = g.synced_once ? g_cfg.max_resync_ms
+                                    : g_cfg.max_offset_sec * 1000.0;
+    if (fabs(median_ms) > limit_ms) {
+        LOG("ERROR: Offset %+.1fms exceeds the limit of %.0fms%s — refusing",
+            median_ms, limit_ms, g.synced_once
+            ? " after the first sync (restart actsc to allow a large step)" : "");
+        LOG_SYNC(LOG_ERR, "Clock set refused: offset=%+.1fms limit=%.0fms",
+                 median_ms, limit_ms);
+        snprintf(g.status, sizeof(g.status), "step of %+.0f ms refused (limit %.0f ms)",
+                 -median_ms, limit_ms);
         return -1;
     }
 
     if (g_cfg.dry_run) {
-        LOG("[DRY-RUN] Would step clock by %+ldms", -median_ms);
+        LOG("[DRY-RUN] Would step clock by %+.1fms", -median_ms);
         LOG_SYNC(LOG_NOTICE,
-                 "[DRY-RUN] Would step clock by %+ldms (samples=%d)",
+                 "[DRY-RUN] Would step clock by %+.1fms (samples=%d)",
                  -median_ms, n);
-        g.sync_done = 1;
-        return 0;
+    } else {
+        /* offset = system clock - ACTS time, so step the clock back by it */
+        struct timespec ts;
+        int64_t ns = now_ns() - (int64_t)llround(median_ms * 1e6);
+        ts.tv_sec  = (time_t)(ns / 1000000000LL);
+        ts.tv_nsec = (long)(ns % 1000000000LL);
+
+        if (clock_settime(CLOCK_REALTIME, &ts) < 0) {
+            LOG("ERROR: clock_settime() failed: %s", strerror(errno));
+            LOG_SYNC(LOG_ERR, "clock_settime() failed: %s", strerror(errno));
+            return -1;
+        }
+
+        LOG("Clock stepped by %+.1fms (samples=%d)", -median_ms, n);
+        LOG_SYNC(LOG_NOTICE, "Clock stepped by %+.1fms (samples=%d)",
+                 -median_ms, n);
     }
 
-    /* offset = system clock - ACTS time, so step the clock back by it */
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    long long ns = (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec
-                 - (long long)median_ms * 1000000LL;
-    ts.tv_sec  = (time_t)(ns / 1000000000LL);
-    ts.tv_nsec = (long)(ns % 1000000000LL);
-
-    if (clock_settime(CLOCK_REALTIME, &ts) < 0) {
-        LOG("ERROR: clock_settime() failed: %s", strerror(errno));
-        LOG_SYNC(LOG_ERR, "clock_settime() failed: %s", strerror(errno));
-        return -1;
-    }
-
-    LOG("Clock stepped by %+ldms (samples=%d)", -median_ms, n);
-    LOG_SYNC(LOG_NOTICE, "Clock stepped by %+ldms (samples=%d)",
-             -median_ms, n);
-
-    g.sync_done = 1;
+    struct tm tm;
+    time_t now = time(NULL);
+    gmtime_r(&now, &tm);
+    snprintf(g.status, sizeof(g.status), "%s %+.1f ms at %02d:%02d UTC",
+             g_cfg.dry_run ? "would step" : "stepped", -median_ms, tm.tm_hour, tm.tm_min);
+    g.synced_once = 1;
+    g.sync_done   = 1;
     return 0;
 }
 
@@ -909,13 +1108,26 @@ static int try_set_clock(void)
 /* ------------------------------------------------------------------ */
 
 /*
- * modem_get_bit — TX path.
- * actsc does not send data — return mark (1) = idle line.
+ * modem_get_bit — TX path, called while spandsp generates the sample at
+ * g.tx_ns.  The only data actsc sends is the echo of the on-time marker.
  */
 static int modem_get_bit(void *user_data)
 {
     (void)user_data;
-    return 1;
+
+    if (g.echo_bit < 0) {
+        if (!g.echo_char) return 1;             /* idle: mark */
+        if (g.otm_pending && g.tx_ns < g.otm_rx_ns + ECHO_TURNAROUND_NS)
+            return 1;                           /* not yet */
+        g.echo_bit = 0;
+        echo_sent(g.tx_ns);
+        return 0;                               /* start bit */
+    }
+    if (g.echo_bit < 8)
+        return (g.echo_char >> g.echo_bit++) & 1;
+    g.echo_bit  = -1;
+    g.echo_char = 0;
+    return 1;                                   /* stop bit */
 }
 
 /*
@@ -979,6 +1191,7 @@ static void modem_put_bit(void *user_data, int bit)
                 g.rx_char_state     = RX_STATE_DATA;
                 g.rx_char_bits      = 0;
                 g.rx_char_bit_count = 0;
+                g.rx_char_start_ns  = g.rx_ns;
             }
             break;
 
@@ -991,7 +1204,7 @@ static void modem_put_bit(void *user_data, int bit)
 
         case RX_STATE_STOP:
             if (bit == 1)
-                feed_char((uint8_t)g.rx_char_bits);
+                feed_char((uint8_t)g.rx_char_bits, g.rx_char_start_ns);
             else
                 LOG("RX framing error: no stop bit (char=0x%02x)",
                     g.rx_char_bits);
@@ -1043,13 +1256,17 @@ static void modem_destroy(void)
 /* ------------------------------------------------------------------ */
 /*  SIP mode — TX audio, on a fixed 20ms heartbeat                      */
 /* ------------------------------------------------------------------ */
-static void send_tx_frame(void)
+/* frame_ns: UTC time of the frame's first sample */
+static void send_tx_frame(int64_t frame_ns)
 {
     int16_t pcm[FRAME_SAMPLES];
 
     if (!g.call || !g.modem) return;
     memset(pcm, 0, sizeof(pcm));
-    v22bis_tx(g.modem, pcm, FRAME_SAMPLES);
+    for (int i = 0; i < FRAME_SAMPLES; i++) {
+        g.tx_ns = frame_ns + i * NS_PER_SAMPLE;
+        v22bis_tx(g.modem, &pcm[i], 1);
+    }
     sip_send_audio(g.call, pcm, FRAME_SAMPLES);
     g.frames_sent++;
 }
@@ -1077,7 +1294,15 @@ static void on_sip_audio(sip_call_t *c, const int16_t *pcm, int n)
 {
     if (c != g.call || !TX_ACTIVE(g.cstate)) return;
     g.frames_recv++;
-    v22bis_rx(g.modem, (int16_t *)pcm, n);
+
+    /* One sample at a time, so the bit callbacks know their time */
+    struct timespec t0;
+    sip_rx_time(c, &t0);
+    for (int i = 0; i < n && g.modem; i++) {
+        int16_t s = pcm[i];
+        g.rx_ns = ts_ns(&t0) + i * NS_PER_SAMPLE;
+        v22bis_rx(g.modem, &s, 1);
+    }
 
     if (g.cstate == CSTATE_CONNECTED && !g.sync_done &&
         g.sample_count >= g_cfg.min_samples)
@@ -1125,6 +1350,10 @@ static int sip_sync_attempt(void)
     g.line_buf[0]   = '\0';
     g.sample_count  = 0;
     g.rx_char_state = RX_STATE_IDLE;
+    g.echo_char     = 0;
+    g.echo_bit      = -1;
+    g.otm_pending   = 0;
+    g.nta           = 0;
 
     if (modem_init() < 0) return -1;
 
@@ -1140,6 +1369,7 @@ static int sip_sync_attempt(void)
     /* ---- main call event loop ---- */
     while (g.running && !g_got_sigterm && g.cstate != CSTATE_IDLE) {
 
+        sdn_watchdog();
         if (g_got_sighup) {
             g_got_sighup = 0;
             logs_reopen();
@@ -1176,7 +1406,10 @@ static int sip_sync_attempt(void)
         }
 
         if (TX_ACTIVE(g.cstate) && ms_until(&g.next_tx) <= 0) {
-            send_tx_frame();
+            /* UTC time of this frame: now, less how late it is */
+            struct timespec mono;
+            clock_gettime(CLOCK_MONOTONIC, &mono);
+            send_tx_frame(now_ns() - (ts_ns(&mono) - ts_ns(&g.next_tx)));
             ts_add_ms(&g.next_tx, FRAME_MS);
             if (ms_until(&g.next_tx) < -FRAME_MS)
                 clock_gettime(CLOCK_MONOTONIC, &g.next_tx);
@@ -1244,6 +1477,15 @@ static int tty_open(const char *device, int baud_flag)
     return fd;
 }
 
+/* TTY mode: echo the on-time marker at once */
+static void echo_now(void)
+{
+    if (g.tty_fd < 0 || !g.echo_char) return;
+    if (write(g.tty_fd, &g.echo_char, 1) == 1)
+        echo_sent(now_ns());
+    g.echo_char = 0;
+}
+
 static int tty_at_command(int fd, const char *cmd, int timeout_sec)
 {
     char line[256];
@@ -1262,6 +1504,7 @@ static int tty_at_command(int fd, const char *cmd, int timeout_sec)
 
     while (time(NULL) < deadline) {
         struct timeval tv = { 1, 0 };
+        sdn_watchdog();
         FD_ZERO(&rfd);
         FD_SET(fd, &rfd);
 
@@ -1300,6 +1543,7 @@ static int tty_wait_connect(int fd, int timeout_sec)
 
     while (time(NULL) < deadline) {
         struct timeval tv = { 1, 0 };
+        sdn_watchdog();
         FD_ZERO(&rfd);
         FD_SET(fd, &rfd);
 
@@ -1353,6 +1597,7 @@ static int tty_wait_device(const char *device, int timeout_sec)
 
     while (time(NULL) < deadline) {
 
+        sdn_watchdog();
         if (g_got_sigterm) return -1;
 
         if (access(device, F_OK) == 0) {
@@ -1426,6 +1671,9 @@ static int tty_sync_attempt(void)
     g.line_buf[0]  = '\0';
     g.sample_count = 0;
     g.sync_done    = 0;
+    g.echo_char    = 0;
+    g.otm_pending  = 0;
+    g.nta          = 0;
 
     int fd = tty_open(g_cfg.tty_device, g_cfg.tty_baud_flag);
     if (fd < 0) return -1;
@@ -1476,6 +1724,7 @@ static int tty_sync_attempt(void)
 
     while (g.running && !g_got_sigterm) {
 
+        sdn_watchdog();
         if (g_got_sighup) {
             g_got_sighup = 0;
             logs_reopen();
@@ -1504,6 +1753,7 @@ static int tty_sync_attempt(void)
 
         uint8_t buf[256];
         ssize_t n = read(fd, buf, sizeof(buf));
+        int64_t t_read = now_ns();
         if (n < 0) {
             if (errno == EINTR) continue;
             LOG("ERROR: read() on TTY: %s", strerror(errno));
@@ -1514,8 +1764,11 @@ static int tty_sync_attempt(void)
             break;
         }
 
+        /* The last byte read had just arrived; each earlier one is a
+           character time (10 bits) older.  Start bits, so one more. */
+        int64_t char_ns = 10 * 1000000000LL / g_cfg.tty_baud;
         for (ssize_t i = 0; i < n; i++)
-            feed_char(buf[i]);
+            feed_char(buf[i], t_read - (n - i) * char_ns);
 
         if (g.sample_count >= g_cfg.min_samples) {
             result = try_set_clock();
@@ -1544,6 +1797,7 @@ static int tty_sync_attempt(void)
 static int do_sync_attempt(void)
 {
     g.sync_attempted++;
+    snprintf(g.status, sizeof(g.status), "attempt %d failed", g.sync_attempted);
 
     LOG("=== Sync attempt #%d (mode=%s) ===",
         g.sync_attempted,
@@ -1576,6 +1830,7 @@ int main(int argc, char *argv[])
 {
     memset(&g_cfg, 0, sizeof(g_cfg));
     g_cfg.mode = MODE_SIP;
+    g_cfg.echo = -1;
     snprintf(g_cfg.config_file, sizeof(g_cfg.config_file),
              "%s", DEFAULT_CONFIG_FILE);
 
@@ -1654,6 +1909,9 @@ int main(int argc, char *argv[])
     LOG("  Max offset     : %ds",   g_cfg.max_offset_sec);
     LOG("  Call timeout   : %ds",   g_cfg.call_timeout);
     LOG("  Dial timeout   : %ds",   g_cfg.dial_timeout);
+    LOG("  Echo marker    : %s",    g_cfg.echo ? "yes" : "no");
+    LOG("  Max step       : %ds first sync, %dms later", g_cfg.max_offset_sec,
+        g_cfg.max_resync_ms);
     LOG("  Dry run        : %s",    g_cfg.dry_run ? "YES" : "no");
     LOG("  Logs           : %s",    LOG_DIR);
 
@@ -1688,6 +1946,8 @@ int main(int argc, char *argv[])
     }
 
     int exit_code = EXIT_SUCCESS;
+    snprintf(g.status, sizeof(g.status), "starting");
+    sdn_send("READY=1");
 
     if (!g_cfg.service_mode) {
         /* ---- One-shot ---- */
@@ -1702,6 +1962,7 @@ int main(int argc, char *argv[])
         /* ---- Service loop ---- */
         LOG("Entering service loop (poll every %ds)",
             g_cfg.poll_interval);
+        int failures = 0;
 
         while (g.running && !g_got_sigterm) {
 
@@ -1710,18 +1971,33 @@ int main(int argc, char *argv[])
                 logs_reopen();
             }
 
-            do_sync_attempt();
+            /* After a failure, try again sooner: 1, 2, 4 ... minutes */
+            int wait;
+            if (do_sync_attempt() == 0) {
+                failures = 0;
+                wait = g_cfg.poll_interval;
+            } else {
+                wait = 60 << (failures < 6 ? failures : 6);
+                failures++;
+                if (wait > g_cfg.poll_interval) wait = g_cfg.poll_interval;
+            }
 
-            time_t sleep_until = time(NULL) + g_cfg.poll_interval;
-            LOG("Next sync in %ds", g_cfg.poll_interval);
-            LOG_SYNC(LOG_INFO, "Next sync in %ds", g_cfg.poll_interval);
+            char st[300];
+            snprintf(st, sizeof(st), "%s; next sync in %d s", g.status, wait);
+            sdn_status(st);
+            LOG("Next sync in %ds", wait);
+            LOG_SYNC(LOG_INFO, "Next sync in %ds", wait);
 
-            while (g.running && !g_got_sigterm) {
+            /* CLOCK_MONOTONIC: unaffected by our own clock steps */
+            struct timespec until;
+            clock_gettime(CLOCK_MONOTONIC, &until);
+            until.tv_sec += wait;
+            while (g.running && !g_got_sigterm && ms_until(&until) > 0) {
+                sdn_watchdog();
                 if (g_got_sighup) {
                     g_got_sighup = 0;
                     logs_reopen();
                 }
-                if (time(NULL) >= sleep_until) break;
                 sleep(1);
             }
         }
@@ -1729,6 +2005,7 @@ int main(int argc, char *argv[])
         LOG("Service loop exited");
     }
 
+    sdn_send("STOPPING=1");
     if (g_cfg.mode == MODE_SIP)
         sip_shutdown();
 

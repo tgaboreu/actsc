@@ -8,7 +8,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+# The main loop pings the watchdog; a hung daemon is restarted
+WatchdogSec=120s
 ExecStart=/usr/local/sbin/actsc --config /etc/actsc/actsc.conf --service
 Restart=on-failure
 RestartSec=60s
@@ -38,12 +41,12 @@ PrivateTmp=true
 # ---------------------------------------------------------------
 # Privilege restrictions
 #
-# clock_settime() requires CAP_SYS_TIME.
-# actsc needs this capability to actually set the system clock.
-# The capability is dropped after use via the ambient set so
-# it is available to the unprivileged actsc user.
+# clock_settime() requires CAP_SYS_TIME.  It is given to the
+# unprivileged actsc user as an ambient capability and is the only
+# capability actsc has (it keeps it, to set the clock at every sync).
+# NoNewPrivileges does not affect ambient capabilities.
 # ---------------------------------------------------------------
-NoNewPrivileges=false
+NoNewPrivileges=true
 CapabilityBoundingSet=CAP_SYS_TIME
 AmbientCapabilities=CAP_SYS_TIME
 
@@ -74,19 +77,16 @@ ProtectControlGroups=true
 ProtectHostname=true
 RemoveIPC=true
 
-# TTY mode needs access to the serial device.
-# When using SIP mode only, PrivateDevices=true is safe.
-# When using TTY mode, comment out PrivateDevices and use
-# DeviceAllow instead:
-   PrivateDevices=false
-   DeviceAllow=/dev/ttyUSB0 rw
-#   DeviceAllow=/dev/ttyS0 rw
-#PrivateDevices=true
+# Devices: only the serial device of TTY mode (plus /dev/null and
+# the like).  Set yours; SIP mode needs none and is unaffected.
+PrivateDevices=false
+DeviceAllow=/dev/ttyUSB0 rw
+#DeviceAllow=/dev/ttyS0 rw
 
 # ---------------------------------------------------------------
 # Network
 # ---------------------------------------------------------------
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target
